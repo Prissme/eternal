@@ -1,19 +1,17 @@
-FROM node:22-alpine
+FROM node:24-alpine
 
 RUN apk add --no-cache tini
 
 WORKDIR /app
-RUN npm install --omit=dev --no-audit --no-fund discord.js@14
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund
+COPY index.js ./
 
-# Le code est du JavaScript malgré son nom : on le renomme dans l'image
-COPY main.py ./index.js
-
-# players.json est écrit dans le dossier courant : on le place dans /data
+# La base SQLite vit dans /data : montez-y un volume persistant
 RUN mkdir /data && chown node:node /data
-WORKDIR /data
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production DATA_DIR=/data OLD_FILE=/data/players.json
 USER node
 
 ENTRYPOINT ["/sbin/tini", "--"]
-CMD ["node", "/app/index.js"]
+CMD ["node", "index.js"]
