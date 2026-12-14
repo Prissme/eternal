@@ -8,9 +8,7 @@ const {
   EmbedBuilder
 } = require("discord.js");
 
-const fs = require("fs");
-const path = require("path");
-const { DatabaseSync } = require("node:sqlite");
+const { Pool } = require("pg");
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
@@ -20,45 +18,63 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds]
 });
 
-const DATA_DIR = process.env.DATA_DIR || "./data";
-fs.mkdirSync(DATA_DIR, { recursive: true });
+// Connexion à Postgres (Supabase) : DATABASE_URL = chaîne "Session pooler"
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }, // connexion chiffrée, certificat non vérifié
+  max: 3 // petit pool, la base peut être partagée avec d'autres bots
+});
+pool.on("error", console.error);
 
-const db = new DatabaseSync(path.join(DATA_DIR, "players.db"));
-db.exec(`CREATE TABLE IF NOT EXISTS players (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  points INTEGER NOT NULL DEFAULT 0,
-  mvp INTEGER NOT NULL DEFAULT 0,
-  country TEXT NOT NULL DEFAULT 'Unknown',
-  tier TEXT NOT NULL DEFAULT 'Unranked'
-)`);
-
-db.exec(`CREATE TABLE IF NOT EXISTS achievements (
-  player_id TEXT NOT NULL,
-  achievement TEXT NOT NULL
-)`);
-const addAchievement = db.prepare("INSERT INTO achievements (player_id, achievement) VALUES (?, ?)");
-const getAchievements = db.prepare("SELECT achievement FROM achievements WHERE player_id = ? ORDER BY rowid DESC LIMIT 9");
-
-const upsert = db.prepare(`INSERT INTO players (id, name, points, mvp, country, tier)
-  VALUES (?, ?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET name = excluded.name, points = excluded.points,
-    mvp = excluded.mvp, country = excluded.country, tier = excluded.tier`);
-
-function savePlayer(id, p) {
-  upsert.run(id, p.name, p.points, p.mvp, p.country, p.tier);
+// Création des tables au démarrage (préfixées pour éviter les collisions)
+async function initDb() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS nullscup_players (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    points INTEGER NOT NULL DEFAULT 0,
+    mvp INTEGER NOT NULL DEFAULT 0,
+    country TEXT NOT NULL DEFAULT 'Unknown',
+    tier TEXT NOT NULL DEFAULT 'Unranked'
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS nullscup_achievements (
+    n BIGSERIAL PRIMARY KEY,
+    player_id TEXT NOT NULL,
+    achievement TEXT NOT NULL
+  )`);
+  // RLS activé : les tables ne sont pas accessibles avec la clé publique
+  await pool.query("ALTER TABLE nullscup_players ENABLE ROW LEVEL SECURITY");
+  await pool.query("ALTER TABLE nullscup_achievements ENABLE ROW LEVEL SECURITY");
 }
 
-function loadData() {
-  const rows = db.prepare("SELECT * FROM players").all();
+async function savePlayer(id, p) {
+  await pool.query(
+    `INSERT INTO nullscup_players (id, name, points, mvp, country, tier)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (id) DO UPDATE SET name = excluded.name, points = excluded.points,
+       mvp = excluded.mvp, country = excluded.country, tier = excluded.tier`,
+    [id, p.name, p.points, p.mvp, p.country, p.tier]
+  );
+}
+
+async function loadData() {
+  const { rows } = await pool.query("SELECT * FROM nullscup_players");
   return Object.fromEntries(rows.map(p => [p.id, p]));
 }
 
-// Import unique de l'ancien players.json, si la base est vide
-const OLD_FILE = process.env.OLD_FILE || "./players.json";
-if (fs.existsSync(OLD_FILE) && Object.keys(loadData()).length === 0) {
-  const old = JSON.parse(fs.readFileSync(OLD_FILE, "utf8"));
-  for (const [id, p] of Object.entries(old)) savePlayer(id, p);
+async function addAchievement(id, text) {
+  await pool.query(
+    "INSERT INTO nullscup_achievements (player_id, achievement) VALUES ($1, $2)",
+    [id, text]
+  );
+}
+
+// Les 9 derniers succès, du plus récent au plus ancien
+async function getAchievements(id) {
+  const { rows } = await pool.query(
+    "SELECT achievement FROM nullscup_achievements WHERE player_id = $1 ORDER BY n DESC LIMIT 9",
+    [id]
+  );
+  return rows;
 }
 
 const commands = [
@@ -145,7 +161,7 @@ client.once("ready", () => {
 
 async function handleCommand(interaction) {
 
-  const data = loadData();
+  const data = await loadData();
   const command = interaction.commandName;
   const isAdmin = interaction.memberPermissions?.has(
     PermissionFlagsBits.Administrator
@@ -173,7 +189,7 @@ async function handleCommand(interaction) {
     if (country) data[user.id].country = country;
     data[user.id].name = user.username;
 
-    savePlayer(user.id, data[user.id]);
+    await savePlayer(user.id, data[user.id]);
 
     return interaction.reply(
       `Added ${points} points to ${user.username}!`
@@ -194,7 +210,7 @@ async function handleCommand(interaction) {
       0, data[user.id].points - points
     );
 
-    savePlayer(user.id, data[user.id]);
+    await savePlayer(user.id, data[user.id]);
     return interaction.reply("Points updated!");
   }
 
@@ -206,12 +222,12 @@ async function handleCommand(interaction) {
     const achievement = interaction.options.getString("achievement").trim();
 
     if (!data[user.id]) {
-      savePlayer(user.id, {
+      await savePlayer(user.id, {
         name: user.username, points: 0, mvp: 0,
         country: "Unknown", tier: "Unranked"
       });
     }
-    addAchievement.run(user.id, achievement);
+    await addAchievement(user.id, achievement);
 
     return interaction.reply(`Achievement added to ${user.username}!`);
   }
@@ -241,7 +257,7 @@ async function handleCommand(interaction) {
 
     if (!p) return interaction.reply("Player not found!");
 
-    const achievements = getAchievements.all(user.id)
+    const achievements = (await getAchievements(user.id))
       .reverse()
       .map(a => `🏆 ${a.achievement}`)
       .join("\n");
@@ -280,7 +296,7 @@ async function handleCommand(interaction) {
     }
 
     data[user.id].mvp++;
-    savePlayer(user.id, data[user.id]);
+    await savePlayer(user.id, data[user.id]);
 
     return interaction.reply(`MVP added to ${user.username}!`);
   }
@@ -347,7 +363,7 @@ async function handleCommand(interaction) {
     }
 
     data[user.id].tier = tier;
-    savePlayer(user.id, data[user.id]);
+    await savePlayer(user.id, data[user.id]);
 
     return interaction.reply(
       `${user.username}'s tier set to ${tier}!`
@@ -381,13 +397,17 @@ client.on("interactionCreate", async interaction => {
 
 client.on("error", console.error);
 
-if (!TOKEN || !CLIENT_ID || !GUILD_ID) {
-  throw new Error("Missing TOKEN, CLIENT_ID or GUILD_ID!");
+if (!TOKEN || !CLIENT_ID || !GUILD_ID || !process.env.DATABASE_URL) {
+  throw new Error("Missing TOKEN, CLIENT_ID or GUILD_ID or DATABASE_URL!");
 }
 
-registerCommands()
+initDb()
+  .then(registerCommands)
   .then(() => client.login(TOKEN))
-  .catch(console.error);
+  .catch(error => {
+    console.error(error);
+    process.exit(1);
+  });
 
 // Port HTTP pour le health check de l'hébergeur
 require("http")
