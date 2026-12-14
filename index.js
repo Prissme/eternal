@@ -33,6 +33,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS players (
   tier TEXT NOT NULL DEFAULT 'Unranked'
 )`);
 
+db.exec(`CREATE TABLE IF NOT EXISTS achievements (
+  player_id TEXT NOT NULL,
+  achievement TEXT NOT NULL
+)`);
+const addAchievement = db.prepare("INSERT INTO achievements (player_id, achievement) VALUES (?, ?)");
+const getAchievements = db.prepare("SELECT achievement FROM achievements WHERE player_id = ? ORDER BY rowid DESC LIMIT 9");
+
 const upsert = db.prepare(`INSERT INTO players (id, name, points, mvp, country, tier)
   VALUES (?, ?, ?, ?, ?, ?)
   ON CONFLICT(id) DO UPDATE SET name = excluded.name, points = excluded.points,
@@ -108,6 +115,17 @@ const commands = [
       o.setName("tier").setDescription("Tier").setMaxLength(50).setRequired(true)),
 
   new SlashCommandBuilder()
+    .setName("add")
+    .setDescription("Add something to a player")
+    .addSubcommand(s => s
+      .setName("achievement")
+      .setDescription("Add an achievement")
+      .addUserOption(o =>
+        o.setName("user").setDescription("Player").setRequired(true))
+      .addStringOption(o =>
+        o.setName("achievement").setDescription("Achievement").setMaxLength(100).setRequired(true))),
+
+  new SlashCommandBuilder()
     .setName("help")
     .setDescription("Show bot commands")
 ].map(c => c.toJSON());
@@ -180,6 +198,24 @@ async function handleCommand(interaction) {
     return interaction.reply("Points updated!");
   }
 
+  if (command === "add" && interaction.options.getSubcommand() === "achievement") {
+    if (!isAdmin)
+      return interaction.reply({ content: "Admin only!", ephemeral: true });
+
+    const user = interaction.options.getUser("user");
+    const achievement = interaction.options.getString("achievement").trim();
+
+    if (!data[user.id]) {
+      savePlayer(user.id, {
+        name: user.username, points: 0, mvp: 0,
+        country: "Unknown", tier: "Unranked"
+      });
+    }
+    addAchievement.run(user.id, achievement);
+
+    return interaction.reply(`Achievement added to ${user.username}!`);
+  }
+
   if (command === "leaderboard") {
     const players = Object.entries(data)
       .sort((a, b) => b[1].points - a[1].points)
@@ -205,15 +241,22 @@ async function handleCommand(interaction) {
 
     if (!p) return interaction.reply("Player not found!");
 
+    const achievements = getAchievements.all(user.id)
+      .reverse()
+      .map(a => `🏆 ${a.achievement}`)
+      .join("\n");
+
     return interaction.reply({
       embeds: [
         new EmbedBuilder()
           .setTitle(`${p.name}'s Profile`)
+          .setThumbnail(user.displayAvatarURL({ size: 256 }))
           .addFields(
             { name: "Points", value: `${p.points}`, inline: true },
             { name: "MVP", value: `${p.mvp}`, inline: true },
             { name: "Country", value: p.country, inline: true },
-            { name: "Tier", value: p.tier, inline: true }
+            { name: "Tier", value: p.tier, inline: true },
+            { name: "Achievements", value: achievements || "None yet" }
           )
           .setColor("Blue")
       ]
@@ -317,7 +360,7 @@ async function handleCommand(interaction) {
         new EmbedBuilder()
           .setTitle("NullsCup Esport Commands")
           .setDescription(
-            "/leaderboard\n/player\n/countrylb\n/mvplb\n/addpoints\n/removepoints\n/addmvp\n/settier"
+            "/leaderboard\n/player\n/countrylb\n/mvplb\n/addpoints\n/removepoints\n/addmvp\n/settier\n/add achievement"
           )
           .setColor("Blue")
       ]
@@ -345,3 +388,8 @@ if (!TOKEN || !CLIENT_ID || !GUILD_ID) {
 registerCommands()
   .then(() => client.login(TOKEN))
   .catch(console.error);
+
+// Port HTTP pour le health check de l'hébergeur
+require("http")
+  .createServer((req, res) => res.end("OK"))
+  .listen(process.env.PORT || 8000);
