@@ -8,7 +8,7 @@ const {
   EmbedBuilder
 } = require("discord.js");
 
-const { Pool } = require("pg");
+const { createClient } = require("@supabase/supabase-js");
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
@@ -18,63 +18,53 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds]
 });
 
-// Connexion à Postgres (Supabase) : DATABASE_URL = chaîne "Session pooler"
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }, // connexion chiffrée, certificat non vérifié
-  max: 3 // petit pool, la base peut être partagée avec d'autres bots
-});
-pool.on("error", console.error);
+// Connexion à Supabase (clé service_role : côté serveur uniquement)
+const supabase = createClient(
+  process.env.SUPABASE_URL || "",
+  process.env.SUPABASE_SERVICE_ROLE_KEY || "",
+  { auth: { persistSession: false } }
+);
 
-// Création des tables au démarrage (préfixées pour éviter les collisions)
+// Renvoie les données ou lève l'erreur de Supabase
+function check({ data, error }) {
+  if (error) throw error;
+  return data;
+}
+
+// Vérifie au démarrage que les tables existent
 async function initDb() {
-  await pool.query(`CREATE TABLE IF NOT EXISTS nullscup_players (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    points INTEGER NOT NULL DEFAULT 0,
-    mvp INTEGER NOT NULL DEFAULT 0,
-    country TEXT NOT NULL DEFAULT 'Unknown',
-    tier TEXT NOT NULL DEFAULT 'Unranked'
-  )`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS nullscup_achievements (
-    n BIGSERIAL PRIMARY KEY,
-    player_id TEXT NOT NULL,
-    achievement TEXT NOT NULL
-  )`);
-  // RLS activé : les tables ne sont pas accessibles avec la clé publique
-  await pool.query("ALTER TABLE nullscup_players ENABLE ROW LEVEL SECURITY");
-  await pool.query("ALTER TABLE nullscup_achievements ENABLE ROW LEVEL SECURITY");
+  check(await supabase.from("nullscup_players").select("id").limit(1));
+  check(await supabase.from("nullscup_achievements").select("n").limit(1));
 }
 
 async function savePlayer(id, p) {
-  await pool.query(
-    `INSERT INTO nullscup_players (id, name, points, mvp, country, tier)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     ON CONFLICT (id) DO UPDATE SET name = excluded.name, points = excluded.points,
-       mvp = excluded.mvp, country = excluded.country, tier = excluded.tier`,
-    [id, p.name, p.points, p.mvp, p.country, p.tier]
-  );
+  const { name, points, mvp, country, tier } = p;
+  check(await supabase.from("nullscup_players")
+    .upsert({ id, name, points, mvp, country, tier }));
 }
 
+// Lecture par pages de 1000 (limite par défaut de l'API)
 async function loadData() {
-  const { rows } = await pool.query("SELECT * FROM nullscup_players");
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const page = check(await supabase.from("nullscup_players")
+      .select("*").order("id").range(from, from + 999));
+    rows.push(...page);
+    if (page.length < 1000) break;
+  }
   return Object.fromEntries(rows.map(p => [p.id, p]));
 }
 
 async function addAchievement(id, text) {
-  await pool.query(
-    "INSERT INTO nullscup_achievements (player_id, achievement) VALUES ($1, $2)",
-    [id, text]
-  );
+  check(await supabase.from("nullscup_achievements")
+    .insert({ player_id: id, achievement: text }));
 }
 
 // Les 9 derniers succès, du plus récent au plus ancien
 async function getAchievements(id) {
-  const { rows } = await pool.query(
-    "SELECT achievement FROM nullscup_achievements WHERE player_id = $1 ORDER BY n DESC LIMIT 9",
-    [id]
-  );
-  return rows;
+  return check(await supabase.from("nullscup_achievements")
+    .select("achievement").eq("player_id", id)
+    .order("n", { ascending: false }).limit(9));
 }
 
 const commands = [
@@ -397,8 +387,8 @@ client.on("interactionCreate", async interaction => {
 
 client.on("error", console.error);
 
-if (!TOKEN || !CLIENT_ID || !GUILD_ID || !process.env.DATABASE_URL) {
-  throw new Error("Missing TOKEN, CLIENT_ID or GUILD_ID or DATABASE_URL!");
+if (!TOKEN || !CLIENT_ID || !GUILD_ID || !process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+  throw new Error("Missing TOKEN, CLIENT_ID, GUILD_ID, SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY!");
 }
 
 initDb()
