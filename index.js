@@ -5,7 +5,11 @@ const {
   Routes,
   SlashCommandBuilder,
   PermissionFlagsBits,
-  EmbedBuilder
+  EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  StringSelectMenuBuilder
 } = require("discord.js");
 
 const { createClient } = require("@supabase/supabase-js");
@@ -65,6 +69,63 @@ async function getAchievements(id) {
   return check(await supabase.from("nullscup_achievements")
     .select("achievement").eq("player_id", id)
     .order("n", { ascending: false }).limit(9));
+}
+
+const PICKER_PAGE_SIZE = 25;
+
+// Tous les achievements d'un joueur, du plus récent au plus ancien
+async function getAllAchievements(id) {
+  return check(await supabase.from("nullscup_achievements")
+    .select("n, achievement").eq("player_id", id)
+    .order("n", { ascending: false }));
+}
+
+// Supprime un achievement précis, uniquement s'il appartient bien au joueur
+async function deleteAchievement(playerId, n) {
+  check(await supabase.from("nullscup_achievements")
+    .delete().eq("n", n).eq("player_id", playerId));
+}
+
+// Menu de sélection (paginé) des achievements d'un joueur
+async function achievementPicker(playerId, page) {
+  const all = await getAllAchievements(playerId);
+  if (all.length === 0) {
+    return { content: `<@${playerId}> n'a aucun achievement.`, components: [] };
+  }
+
+  const pages = Math.ceil(all.length / PICKER_PAGE_SIZE);
+  page = Math.min(Math.max(page, 0), pages - 1);
+  const slice = all.slice(page * PICKER_PAGE_SIZE, (page + 1) * PICKER_PAGE_SIZE);
+
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(`rmach:pick:${playerId}`)
+    .setPlaceholder("Choisis l'achievement à supprimer")
+    .addOptions(slice.map(a => ({
+      label: a.achievement.slice(0, 100),
+      value: String(a.n)
+    })));
+
+  const components = [new ActionRowBuilder().addComponents(select)];
+
+  if (pages > 1) {
+    components.push(new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`rmach:page:${playerId}:${page - 1}`)
+        .setLabel("◀ Précédent")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(page === 0),
+      new ButtonBuilder()
+        .setCustomId(`rmach:page:${playerId}:${page + 1}`)
+        .setLabel("Suivant ▶")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(page === pages - 1)
+    ));
+  }
+
+  return {
+    content: `Achievements de <@${playerId}> (page ${page + 1}/${pages}, ${all.length} au total) : choisis celui à supprimer.`,
+    components
+  };
 }
 
 const commands = [
@@ -130,6 +191,15 @@ const commands = [
         o.setName("user").setDescription("Player").setRequired(true))
       .addStringOption(o =>
         o.setName("achievement").setDescription("Achievement").setMaxLength(100).setRequired(true))),
+
+  new SlashCommandBuilder()
+    .setName("remove")
+    .setDescription("Remove something from a player")
+    .addSubcommand(s => s
+      .setName("achievements")
+      .setDescription("Remove an achievement from a player")
+      .addUserOption(o =>
+        o.setName("user").setDescription("Player").setRequired(true))),
 
   new SlashCommandBuilder()
     .setName("help")
@@ -220,6 +290,14 @@ async function handleCommand(interaction) {
     await addAchievement(user.id, achievement);
 
     return interaction.reply(`Achievement added to ${user.username}!`);
+  }
+
+  if (command === "remove" && interaction.options.getSubcommand() === "achievements") {
+    if (!isAdmin)
+      return interaction.reply({ content: "Admin only!", ephemeral: true });
+
+    const user = interaction.options.getUser("user");
+    return interaction.reply({ ...(await achievementPicker(user.id, 0)), ephemeral: true });
   }
 
   if (command === "leaderboard") {
@@ -366,7 +444,7 @@ async function handleCommand(interaction) {
         new EmbedBuilder()
           .setTitle("NullsCup Esport Commands")
           .setDescription(
-            "/leaderboard\n/player\n/countrylb\n/mvplb\n/addpoints\n/removepoints\n/addmvp\n/settier\n/add achievement"
+            "/leaderboard\n/player\n/countrylb\n/mvplb\n/addpoints\n/removepoints\n/addmvp\n/settier\n/add achievement\n/remove achievements"
           )
           .setColor("Blue")
       ]
@@ -374,10 +452,46 @@ async function handleCommand(interaction) {
   }
 }
 
+// Boutons de pagination et menu de sélection de /remove achievements
+async function handleComponent(interaction) {
+  const [scope, action, playerId, page] = interaction.customId.split(":");
+  if (scope !== "rmach") return;
+
+  const isAdmin = interaction.memberPermissions?.has(
+    PermissionFlagsBits.Administrator
+  );
+  if (!isAdmin)
+    return interaction.reply({ content: "Admin only!", ephemeral: true });
+
+  await interaction.deferUpdate();
+
+  if (interaction.isButton() && action === "page") {
+    return interaction.editReply(await achievementPicker(playerId, Number(page)));
+  }
+
+  if (interaction.isStringSelectMenu() && action === "pick") {
+    const n = interaction.values[0];
+
+    const row = check(await supabase.from("nullscup_achievements")
+      .select("achievement").eq("n", n).eq("player_id", playerId).maybeSingle());
+
+    if (!row)
+      return interaction.editReply({ content: "Cet achievement n'existe plus.", components: [] });
+
+    await deleteAchievement(playerId, n);
+
+    return interaction.editReply({
+      content: `✅ Achievement supprimé de <@${playerId}> : **${row.achievement}**`,
+      components: []
+    });
+  }
+}
+
 client.on("interactionCreate", async interaction => {
-  if (!interaction.isChatInputCommand()) return;
+  if (!interaction.isChatInputCommand() && !interaction.isButton() && !interaction.isStringSelectMenu()) return;
   try {
-    await handleCommand(interaction);
+    if (interaction.isChatInputCommand()) await handleCommand(interaction);
+    else await handleComponent(interaction);
   } catch (error) {
     console.error(error);
     const msg = { content: "Something went wrong.", ephemeral: true };
